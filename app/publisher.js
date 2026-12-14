@@ -119,6 +119,7 @@ function render() {
   $('password_state').textContent = at(state.passwordSet ? 'passwordSet' : 'passwordNotSet');
   $('btn_remove_password').hidden = !state.passwordSet;
   $('channel_input_language').replaceChildren(...state.languages.map((code) => new Option(languageLabel(code), code)));
+  renderApiKeys();
   renderChannels();
 }
 
@@ -181,6 +182,8 @@ function updateCard(card, channel) {
   card.querySelector('.name').textContent = channel.name;
   card.querySelector('.language').textContent = languageLabel(channel.language);
   card.querySelector('.listeners').textContent = channel.listeners;
+  card.querySelector('.consumers').hidden = !channel.consumers;
+  card.querySelector('.consumers .count').textContent = channel.consumers;
   const badge = card.querySelector('.state');
   badge.className = `badge state ${channel.live ? 'live' : ''}`;
   badge.textContent = at(mine ? 'sending' : elsewhere ? 'sendingElsewhere' : want ? 'connecting' : 'off');
@@ -407,6 +410,48 @@ $('btn_remove_password').addEventListener('click', () => {
   if (confirm(at('confirmRemovePassword'))) setPassword('');
 });
 
+// ---- API keys for external consumers ----
+function renderApiKeys() {
+  $('api_keys').replaceChildren(...(state.apiKeys.length ? state.apiKeys.map((key) => {
+    const row = document.createElement('div');
+    row.className = 'key-row';
+    const text = document.createElement('div');
+    const name = document.createElement('p');
+    name.textContent = key.name;
+    const info = document.createElement('p');
+    info.className = 'muted';
+    info.textContent = at('keyInfo', { date: formatDay(key.created.slice(0, 10)), n: key.consumers });
+    text.append(name, info);
+    const revoke = document.createElement('button');
+    revoke.type = 'button';
+    revoke.className = 'btn text small';
+    revoke.style.color = 'var(--danger)';
+    revoke.textContent = at('revokeKey');
+    revoke.addEventListener('click', async () => {
+      if (!confirm(at('confirmRevokeKey', { name: key.name }))) return;
+      await request('admin:revokeApiKey', { id: key.id }).catch((err) => toast(errorText(err)));
+    });
+    row.append(text, revoke);
+    return row;
+  }) : [Object.assign(document.createElement('p'), { className: 'muted', textContent: at('noKeys') })]));
+}
+
+$('form_api_key').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    const { key } = await request('admin:createApiKey', { name: $('input_key_name').value });
+    $('input_key_name').value = '';
+    $('new_key_value').textContent = key;
+    $('new_key').hidden = false;
+  } catch (err) {
+    toast(errorText(err));
+  }
+});
+$('dialog_settings').addEventListener('close', () => {
+  $('new_key').hidden = true;
+  $('new_key_value').textContent = '';
+});
+
 async function setPassword(password) {
   try {
     const result = await request('admin:setPassword', { password });
@@ -453,7 +498,7 @@ async function loadStats() {
   $('stats_table').replaceChildren(...data.perDay.slice().reverse().map((d) => {
     const row = document.createElement('tr');
     const minutes = `${Math.floor(d.minutes / 60)}:${String(d.minutes % 60).padStart(2, '0')} h`;
-    for (const [text, cls] of [[formatDay(d.day), ''], [at('weekdays')[new Date(`${d.day}T12:00:00`).getDay()], ''], [d.avg, 'num'], [d.max, 'num'], [minutes, 'num']]) {
+    for (const [text, cls] of [[formatDay(d.day), ''], [at('weekdays')[new Date(`${d.day}T12:00:00`).getDay()], ''], [d.avg, 'num'], [d.max, 'num'], [minutes, 'num'], [d.external ?? 0, 'num']]) {
       const cell = document.createElement('td');
       cell.textContent = text;
       cell.className = cls;

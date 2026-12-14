@@ -82,23 +82,52 @@ All requests use acknowledgements `(error, result)`; `error` is a stable code su
 | `stopListening` | request | closes the receive transport |
 | `consumerClosed` / `reloadPage` | server → listener | sender stopped / admin requested a reload |
 | `admin:login` `{ password }` | request | returns `{ token }` (HMAC, 30 days) |
-| `admin:state` | request + push to room `admins` | channels incl. listener counts, settings |
+| `admin:state` | request + push to room `admins` | channels incl. listener and external consumer counts, API keys (without hash) with their session count, settings |
 | `admin:saveChannel`, `admin:deleteChannel`, `admin:setTitle`, `admin:setPassword` | request | configuration |
 | `admin:publish` `{ channelId }`, `admin:produce`, `admin:stopPublish` | request | sending from a browser; `admin:stopPublish` also stops a server capture |
 | `admin:devices` | request | `{ devices: [{ id, name, inputs }] }`, or `ffmpeg_missing` |
 | `admin:startCapture` `{ channelId, device, input }` | request | sending from an audio input of the server |
 | `admin:levels` | server → admins | `{ <channelId>: 0..1 }` peak levels of server captures, 10 per second |
 | `admin:reload` `{ channelId }` | request | reloads the listener pages of a channel |
-| `admin:stats` `{ channelId, days }` | request | per-day and per-weekday averages |
+| `admin:stats` `{ channelId, days }` | request | per-day and per-weekday averages, per day also the highest number of external consumers |
+| `admin:createApiKey` `{ name }`, `admin:revokeApiKey` `{ id }` | request | keys for external consumers; the key is returned only once |
 | `admin:loggedOut` | server → socket | a password was set; the socket lost admin rights |
+
+## Interface for external consumers
+
+Other servers (e.g. MediaMTX) pull channels over WHEP. The interface knows no consumer in particular.
+
+- **Off without keys:** while `config.apiKeys` is empty, every path below `/api/v1` and `/whep` answers `404`.
+- **Keys:** `admin:createApiKey { name }` returns `{ key }` once; the key looks like `ecg_<id>.<43 base64url chars>`.
+  Only `{ id, name, hash, created }` is stored, the hash is scrypt like the admin password. `admin:revokeApiKey { id }`
+  removes the key and closes its sessions. Requests carry `Authorization: Bearer <key>`; a wrong or missing key gets `401`
+  with `WWW-Authenticate: Bearer`.
+- **Rate limit per client address:** 120 requests per minute; after 10 wrong keys in a minute every request gets `429`
+  (`Retry-After: 60`) before the key is checked, so scrypt cannot be used to load the server.
+- `GET /api/v1/channels?filter=&skip=&take=` returns `{ totalCount, items: [{ id, name, language, live }] }`.
+  `filter` matches the name case-insensitively, `skip`/`take` page through the result (defaults 0/100, `take` is capped
+  at 100); other values for `skip`/`take` get `400 { error: "invalid_paging" }`.
+- `POST /whep/:channelId` (RFC 9725) takes an SDP offer (`Content-Type: application/sdp`, otherwise `415`; at most 64 kB).
+  Unknown channel `404`, channel not live `409`, more than 50 sessions `503`, an offer without an Opus audio section that
+  can receive (`recvonly`/`sendrecv`), ICE credentials or a fingerprint `400`. The answer (`201`, `Location:
+  /whep/:channelId/:sessionId`) comes from a `WebRtcTransport` on the shared `WebRtcServer` (ICE lite, same `RTC_PORT`)
+  with one consumer of the channel's producer: Opus 1:1, no transcoding. Every other section of the offer (video, data
+  channel, further audio) is rejected with port 0 and left out of `BUNDLE`. No trickle ICE: `PATCH` gets `405`.
+- The router announces Opus as payload type 111 (browsers and pion use it), so the answer normally keeps the payload type
+  of the offer. Browsers and mediasoup-client negotiate the payload type themselves, so listeners and senders are not affected.
+- A session ends with `DELETE` on its location (same key only), when the producer closes (channel stopped or deleted),
+  when ICE disconnects or DTLS fails, when DTLS is not connected after 30 s, and when its key is revoked. A consumer that
+  wants to continue (MediaMTX does) sends a new offer.
+- Sessions are counted per channel and key (`consumers` in `admin:state`), never as listeners.
 
 ## Data
 
 Stored in `DATA_DIR` (default `data/`, installers use `/opt/ecg-stream/data` or `%ProgramData%\ecg-stream`):
 
-- `config.json` – `{ title, channels: [{ id, name, language, source?: { device, input, inputs, live } }], auth: { hash, secret } | null }`.
-  The password is hashed with scrypt; `secret` signs session tokens and is rotated with every password change.
-- `stats.json` – `{ days: { "YYYY-MM-DD": { <channelId> | "*": { name, n, m, sum, max } } } }`.
+- `config.json` – `{ title, channels: [{ id, name, language, source?: { device, input, inputs, live } }], auth: { hash, secret } | null, apiKeys: [{ id, name, hash, created }] }`.
+  The password and the API keys are hashed with scrypt; `secret` signs session tokens and is rotated with every password change.
+- `stats.json` – `{ days: { "YYYY-MM-DD": { <channelId> | "*": { name, n, m, sum, max, x? } } } }`.
+  `x` is the highest number of external consumers in the samples of that day.
   One sample per minute for every live channel (`*` = sum of all live channels); `n` = live minutes, `m` = minutes with
   at least one listener. Averages are `round(sum / m)`, i.e. whole listeners over the minutes anyone listened
   (entries written before `m` existed fall back to `n`; any day with a listener shows at least 1). Weekday averages are the rounded mean of the daily averages. 400 days are kept; the file is written every 5 minutes and on shutdown.
@@ -117,6 +146,9 @@ The admin settings show it as the listener address (never a loopback address).
   address (counted before the password check, so parallel guesses are limited too; behind a reverse proxy all clients share one address).
 - Only `socket.io/client-dist` is served from `node_modules`. Responses carry a restrictive CSP and `nosniff`/`DENY` headers.
 - Channel names are length-limited, languages are whitelisted, rendering uses `textContent` only.
+- The interface for external consumers is off without keys and needs a key on every request (see above). It is not
+  protected against eavesdropping on plain HTTP; outside a trusted network put it behind a reverse proxy with HTTPS.
+  The media itself is always encrypted (DTLS-SRTP).
 
 ## Installers
 
@@ -130,5 +162,8 @@ firewall for `PORT` and `RTC_PORT`. Running them again updates the installation 
 
 `npm test` runs `node --test` on `test/`: unit tests for validation, statistics, passwords/tokens and IP detection, and
 an integration test that starts a real server (mediasoup included) and drives it with the socket.io client. The capture
-test uses an ffmpeg `lavfi` test tone instead of a device and is skipped without ffmpeg.
+test uses an ffmpeg `lavfi` test tone instead of a device and is skipped without ffmpeg. The WHEP tests answer offers
+like the ones of browsers and MediaMTX; one test starts MediaMTX (`bluenviron/mediamtx:1.22.1`) in Docker, lets it pull a
+channel over WHEP and checks that Opus arrives. It needs ffmpeg, Docker and a network address the container can reach
+(`IP` detection), and is skipped otherwise.
 WebRTC media itself is verified manually in a browser (admin page + listener page).

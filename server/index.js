@@ -20,15 +20,23 @@ const MAX_NAME_LENGTH = 60;
 const STATS_KEEP_DAYS = 400;
 const SESSION_DAYS = 30;
 const LOGIN_ATTEMPTS = 5;
-const MEDIA_CODECS = [{ kind: 'audio', mimeType: 'audio/opus', clockRate: 48000, channels: 2 }];
+// 111 is the Opus payload type of browsers and pion, so WHEP answers can keep the payload type of the offer.
+const MEDIA_CODECS = [{ kind: 'audio', mimeType: 'audio/opus', clockRate: 48000, channels: 2, preferredPayloadType: 111 }];
 const CAPTURE_PAYLOAD_TYPE = 101;
 const CAPTURE_RETRY_MS = 3000;
+const PAGE_SIZE = 100;
+const MAX_WHEP_SESSIONS = 50;
+const WHEP_CONNECT_MS = 30000;
+const API_REQUESTS_PER_MINUTE = 120;
+const API_FAILURES_PER_MINUTE = 10;
+const API_KEY = /^ecg_([0-9a-f]{8})\.([A-Za-z0-9_-]{43})$/;
 
 function defaultConfig() {
   return {
     title: 'E.C.G. Bremen e.V.',
     channels: [{ id: newId(), name: 'Übersetzung', language: 'de' }],
     auth: null,
+    apiKeys: [],
   };
 }
 
@@ -59,6 +67,104 @@ function validateChannel({ name, language } = {}) {
   return { name, language };
 }
 
+/** Returns the trimmed name of an API key, or throws an error with code invalid_name. */
+function validateKeyName(name) {
+  name = typeof name === 'string' ? name.trim() : '';
+  if (!name || name.length > MAX_NAME_LENGTH) throw new Error('invalid_name');
+  return name;
+}
+
+/** Creates an API key and resolves with { key, entry }: the key is shown once, the entry with its hash is stored. */
+async function createApiKey(name) {
+  const id = newId();
+  const secret = crypto.randomBytes(32).toString('base64url');
+  return { key: `ecg_${id}.${secret}`, entry: { id, name: validateKeyName(name), hash: await hashPassword(secret), created: new Date().toISOString() } };
+}
+
+/** Resolves with the stored entry of the given API key, or null when the key is malformed, unknown or revoked. */
+async function findApiKey(entries, key) {
+  const [, id, secret] = API_KEY.exec(typeof key === 'string' ? key : '') || [];
+  const entry = id && entries.find((e) => e.id === id);
+  return entry && (await verifyPassword(secret, entry.hash)) ? entry : null;
+}
+
+/**
+ * Returns one page of channels as { totalCount, items }. filter searches the name case-insensitively; skip and take
+ * page through the result (take at most 100). Throws invalid_paging for skip or take that are no valid numbers.
+ */
+function pageChannels(channels, { filter, skip, take } = {}) {
+  const number = (value, fallback) => (value === undefined || value === '' ? fallback : /^\d+$/.test(value) ? Number(value) : NaN);
+  skip = number(skip, 0);
+  take = Math.min(number(take, PAGE_SIZE), PAGE_SIZE);
+  if (!Number.isSafeInteger(skip) || !(take >= 1)) throw new Error('invalid_paging');
+  const search = typeof filter === 'string' ? filter.trim().toLocaleLowerCase() : '';
+  const matches = channels.filter((c) => c.name.toLocaleLowerCase().includes(search));
+  return { totalCount: matches.length, items: matches.slice(skip, skip + take) };
+}
+
+/**
+ * Parses a WHEP offer (RFC 9725). Returns the ICE and DTLS parameters, the media sections and the index of the first
+ * audio section that can receive Opus, together with its Opus payload type.
+ * Throws invalid_sdp when the offer lacks them.
+ */
+function parseOffer(sdp) {
+  if (typeof sdp !== 'string') throw new Error('invalid_sdp');
+  const [session, ...sections] = sdp.split(/\r?\n(?=m=)/);
+  const attrs = (text) => text.split(/\r?\n/).filter((l) => l.startsWith('a=')).map((l) => l.slice(2));
+  const value = (lines, name) => lines.find((l) => l.startsWith(`${name}:`))?.slice(name.length + 1).trim();
+  const sessionAttrs = attrs(session);
+  const media = sections.map((text) => {
+    const [, kind, port, proto, formats] = /^m=(\S+) (\d+) (\S+) ?(.*)/.exec(text) || [];
+    const lines = attrs(text);
+    const opus = lines.map((l) => /^rtpmap:(\d+) opus\/48000(?:\/(\d+))?$/i.exec(l)).find(Boolean);
+    const format = (formats || '').trim().split(/\s+/)[0] || '';
+    return {
+      kind, port: Number(port), proto, format, rtpmap: lines.find((l) => l.startsWith(`rtpmap:${format} `))?.slice(8 + format.length), mid: value(lines, 'mid'),
+      direction: ['sendrecv', 'recvonly', 'sendonly', 'inactive'].find((d) => lines.includes(d)) || 'sendrecv',
+      iceUfrag: value(lines, 'ice-ufrag'), icePwd: value(lines, 'ice-pwd'), setup: value(lines, 'setup'),
+      fingerprints: lines.filter((l) => l.startsWith('fingerprint:')).map((l) => l.slice(12).trim().split(/\s+/)),
+      opus: opus && { payloadType: Number(opus[1]) },
+    };
+  });
+  const audio = media.findIndex((m) => m.kind === 'audio' && m.port > 0 && m.opus && /SAVPF/.test(m.proto) && ['sendrecv', 'recvonly'].includes(m.direction));
+  const section = media[audio];
+  const iceUfrag = section?.iceUfrag || value(sessionAttrs, 'ice-ufrag');
+  const icePwd = section?.icePwd || value(sessionAttrs, 'ice-pwd');
+  const fingerprints = (section?.fingerprints.length ? section.fingerprints : sessionAttrs.filter((l) => l.startsWith('fingerprint:')).map((l) => l.slice(12).trim().split(/\s+/)))
+    .filter(([algorithm, fp]) => algorithm && fp).map(([algorithm, fp]) => ({ algorithm: algorithm.toLowerCase(), value: fp.toUpperCase() }));
+  if (!section || section.mid === undefined || !iceUfrag || !icePwd || !fingerprints.length) throw new Error('invalid_sdp');
+  return { media, audio, iceUfrag, icePwd, fingerprints, setup: section.setup || value(sessionAttrs, 'setup') || 'actpass' };
+}
+
+/**
+ * Builds the SDP answer to a parsed WHEP offer. The audio section sends the consumer with ICE lite; every other
+ * section is rejected. transport: { iceParameters, iceCandidates, dtlsParameters }, consumer: { rtpParameters }.
+ */
+function buildAnswer(offer, { iceParameters, iceCandidates, dtlsParameters }, { rtpParameters }) {
+  const codec = rtpParameters.codecs[0];
+  const { ssrc } = rtpParameters.encodings[0];
+  const fingerprint = dtlsParameters.fingerprints.find((f) => f.algorithm === 'sha-256') || dtlsParameters.fingerprints.at(-1);
+  const fmtp = Object.entries({ minptime: 10, useinbandfec: 1, stereo: 1, 'sprop-stereo': 1, ...codec.parameters }).map(([k, v]) => `${k}=${v}`).join(';');
+  const audio = offer.media[offer.audio];
+  const lines = ['v=0', `o=- ${crypto.randomInt(1, 2 ** 31)} 2 IN IP4 127.0.0.1`, 's=-', 't=0 0', 'a=ice-lite', `a=group:BUNDLE ${audio.mid}`, 'a=msid-semantic: WMS *'];
+  offer.media.forEach((m, i) => {
+    if (i !== offer.audio) {
+      lines.push(`m=${m.kind} 0 ${m.proto} ${m.format}`.trimEnd(), 'c=IN IP4 0.0.0.0', ...(m.mid !== undefined ? [`a=mid:${m.mid}`] : []), 'a=inactive',
+        ...(m.rtpmap ? [`a=rtpmap:${m.format} ${m.rtpmap}`] : []));
+      return;
+    }
+    lines.push(`m=audio 9 ${m.proto} ${codec.payloadType}`, 'c=IN IP4 0.0.0.0', `a=mid:${m.mid}`, 'a=sendonly',
+      `a=ice-ufrag:${iceParameters.usernameFragment}`, `a=ice-pwd:${iceParameters.password}`,
+      `a=fingerprint:${fingerprint.algorithm} ${fingerprint.value}`, `a=setup:${offer.setup === 'passive' ? 'active' : 'passive'}`,
+      'a=rtcp-mux', 'a=rtcp-rsize', `a=rtpmap:${codec.payloadType} opus/${codec.clockRate}/${codec.channels || 2}`,
+      ...(fmtp ? [`a=fmtp:${codec.payloadType} ${fmtp}`] : []),
+      `a=ssrc:${ssrc} cname:${rtpParameters.rtcp?.cname || 'ecg'}`, `a=msid:ecg audio`,
+      ...iceCandidates.map((c) => `a=candidate:${c.foundation} 1 ${c.protocol} ${c.priority} ${c.address || c.ip} ${c.port} typ ${c.type}${c.protocol === 'tcp' ? ` tcptype ${c.tcpType || 'passive'}` : ''}`),
+      'a=end-of-candidates');
+  });
+  return `${lines.join('\r\n')}\r\n`;
+}
+
 /** Returns the local calendar date as YYYY-MM-DD. */
 function dayKey(date = new Date()) {
   const pad = (n) => String(n).padStart(2, '0');
@@ -67,25 +173,28 @@ function dayKey(date = new Date()) {
 
 /**
  * Adds one listener sample per live channel (and their total) to the stats of the given day.
- * n counts live minutes, m the minutes with at least one listener.
+ * n counts live minutes, m the minutes with at least one listener, x the highest number of external consumers.
  */
 function addStatsSample(stats, day, samples) {
   if (!samples.length) return;
   const entry = (stats.days[day] = stats.days[day] || {});
-  const add = (key, name, count) => {
+  const add = (key, name, count, external) => {
     const e = (entry[key] = entry[key] || { name, n: 0, m: 0, sum: 0, max: 0 });
     e.name = name;
     e.n += 1;
     if (count > 0) e.m = (e.m ?? 0) + 1;
     e.sum += count;
     e.max = Math.max(e.max, count);
+    if (external > 0) e.x = Math.max(e.x ?? 0, external);
   };
   let total = 0;
-  for (const { id, name, count } of samples) {
-    add(id, name, count);
+  let externals = 0;
+  for (const { id, name, count, external = 0 } of samples) {
+    add(id, name, count, external);
     total += count;
+    externals += external;
   }
-  add('*', '', total);
+  add('*', '', total, externals);
   const keep = Object.keys(stats.days).sort().slice(-STATS_KEEP_DAYS);
   for (const key of Object.keys(stats.days)) if (!keep.includes(key)) delete stats.days[key];
 }
@@ -105,7 +214,7 @@ function summarizeStats(stats, key = '*', days = 90, today = new Date()) {
     if (day < fromKey || !e || !e.n) continue;
     const heard = e.m ?? e.n;
     const avg = e.sum > 0 ? Math.max(1, Math.round(e.sum / heard)) : 0;
-    perDay.push({ day, avg, max: e.max, minutes: e.n });
+    perDay.push({ day, avg, max: e.max, minutes: e.n, external: e.x ?? 0 });
     const w = weekdays[new Date(`${day}T12:00:00`).getDay()];
     w.sum += avg;
     w.days += 1;
@@ -311,6 +420,8 @@ async function start({
   const findChannel = (id) => config.channels.find((c) => c.id === id);
   const listenerCount = (id) => listeners.get(id)?.size || 0;
   const loginFailures = new Map();
+  const whepSessions = new Map();
+  const consumerCount = (id) => [...whepSessions.values()].filter((s) => s.channelId === id).length;
 
   // ---- HTTP ----
   const app = express();
@@ -324,6 +435,107 @@ async function start({
     });
     next();
   });
+  // ---- interface for external consumers (off without API keys) ----
+  const apiRequests = new Map();
+  const apiFailures = new Map();
+  // Counts a hit for key within the current minute and returns whether the limit is exceeded.
+  const exceeded = (map, key, limit, count = true) => {
+    const now = Date.now();
+    for (const [k, entry] of map) if (entry.until <= now) map.delete(k);
+    const entry = map.get(key) || { count: 0, until: now + 60000 };
+    if (count) map.set(key, Object.assign(entry, { count: entry.count + 1 }));
+    return entry.count > limit;
+  };
+  app.use(['/api/v1', '/whep'], async (req, res, next) => {
+    if (!config.apiKeys.length) return res.sendStatus(404);
+    const client = req.socket.remoteAddress;
+    // Keys are checked with scrypt, so a client with too many wrong keys is refused before the check.
+    if (exceeded(apiRequests, client, API_REQUESTS_PER_MINUTE) || exceeded(apiFailures, client, API_FAILURES_PER_MINUTE - 1, false)) {
+      return res.set('Retry-After', '60').sendStatus(429);
+    }
+    const [scheme, key] = (req.get('authorization') || '').split(' ');
+    req.apiKey = /^bearer$/i.test(scheme) ? await findApiKey(config.apiKeys, key) : null;
+    if (req.apiKey) return next();
+    exceeded(apiFailures, client, API_FAILURES_PER_MINUTE);
+    return res.set('WWW-Authenticate', 'Bearer').sendStatus(401);
+  });
+
+  app.get('/api/v1/channels', (req, res) => {
+    try {
+      res.json(pageChannels(publicChannels(), req.query));
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.post('/whep/:channelId', express.text({ type: 'application/sdp', limit: '64kb' }), async (req, res) => {
+    if (!req.is('application/sdp')) return res.sendStatus(415);
+    const { channelId } = req.params;
+    if (!findChannel(channelId)) return res.sendStatus(404);
+    const producer = live.get(channelId)?.producer;
+    if (!producer) return res.sendStatus(409);
+    if (whepSessions.size >= MAX_WHEP_SESSIONS) return res.set('Retry-After', '10').sendStatus(503);
+    let offer;
+    try {
+      offer = parseOffer(req.body);
+    } catch {
+      return res.status(400).type('text/plain').send('invalid_sdp');
+    }
+    const { payloadType } = offer.media[offer.audio].opus;
+    const rtpCapabilities = { codecs: [{ kind: 'audio', mimeType: 'audio/opus', clockRate: 48000, channels: 2, preferredPayloadType: payloadType, rtcpFeedback: [] }], headerExtensions: [] };
+    if (!router.canConsume({ producerId: producer.id, rtpCapabilities })) return res.status(400).type('text/plain').send('cannot_consume');
+    const transport = await router.createWebRtcTransport({ webRtcServer, enableUdp: true, enableTcp: true, preferUdp: true });
+    const session = { id: crypto.randomBytes(16).toString('hex'), channelId, keyId: req.apiKey.id, transport };
+    let consumer;
+    try {
+      await transport.connect({ dtlsParameters: { role: offer.setup === 'passive' ? 'server' : 'client', fingerprints: offer.fingerprints } });
+      consumer = await transport.consume({ producerId: producer.id, rtpCapabilities });
+      consumer.on('producerclose', () => closeSession(session));
+    } catch (err) {
+      transport.close();
+      console.error('WHEP session failed:', err.message);
+      return res.status(400).type('text/plain').send('invalid_sdp');
+    }
+    if (live.get(channelId)?.producer !== producer || !config.apiKeys.includes(req.apiKey)) {
+      transport.close();
+      return res.sendStatus(409);
+    }
+    whepSessions.set(session.id, session);
+    transport.observer.on('close', () => closeSession(session));
+    transport.on('icestatechange', (state) => state === 'disconnected' && closeSession(session));
+    transport.on('dtlsstatechange', (state) => ['failed', 'closed'].includes(state) && closeSession(session));
+    session.timer = setTimeout(() => transport.dtlsState !== 'connected' && closeSession(session), WHEP_CONNECT_MS);
+    pushAdminState();
+    res.status(201).type('application/sdp').set('Location', `/whep/${encodeURIComponent(channelId)}/${session.id}`)
+      .send(buildAnswer(offer, transport, consumer));
+  });
+
+  const ownSession = (req) => {
+    const session = whepSessions.get(req.params.sessionId);
+    return session?.channelId === req.params.channelId && session.keyId === req.apiKey.id ? session : null;
+  };
+  app.delete('/whep/:channelId/:sessionId', (req, res) => {
+    const session = ownSession(req);
+    if (!session) return res.sendStatus(404);
+    closeSession(session);
+    return res.sendStatus(200);
+  });
+  app.patch('/whep/:channelId/:sessionId', (req, res) => res.status(ownSession(req) ? 405 : 404).set('Allow', 'DELETE').end());
+  // Errors of the interface (e.g. a body above 64 kB) are answered with their status only, never with a stack trace.
+  app.use(['/api/v1', '/whep'], (err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    if (!err.status) console.error('External consumer request failed:', err.message);
+    return res.sendStatus(err.status || 500);
+  });
+
+  function closeSession(session) {
+    if (whepSessions.get(session.id) !== session) return;
+    whepSessions.delete(session.id);
+    clearTimeout(session.timer);
+    session.transport.close();
+    pushAdminState();
+  }
+
   app.get('/stats.html', (req, res) => res.redirect('/publish.html#stats'));
   app.get('/admin', (req, res) => res.redirect('/publish.html'));
   app.use(express.static(path.join(__dirname, '..', 'app')));
@@ -343,7 +555,8 @@ async function start({
     passwordSet: !!config.auth,
     languages: LANGUAGES,
     addresses: announcedIp && !announcedIp.startsWith('127.') ? [`http://${announcedIp}${port === 80 ? '' : `:${port}`}`] : [],
-    channels: config.channels.map((c) => ({ ...c, live: live.has(c.id), publisher: live.get(c.id)?.socketId || null, capture: captureState(c.id), listeners: listenerCount(c.id) })),
+    channels: config.channels.map((c) => ({ ...c, live: live.has(c.id), publisher: live.get(c.id)?.socketId || null, capture: captureState(c.id), listeners: listenerCount(c.id), consumers: consumerCount(c.id) })),
+    apiKeys: config.apiKeys.map(({ id, name, created }) => ({ id, name, created, consumers: [...whepSessions.values()].filter((s) => s.keyId === id).length })),
   });
   const broadcastChannels = () => {
     io.emit('channels', { title: config.title, channels: publicChannels() });
@@ -662,6 +875,21 @@ async function start({
       io.to(`ch:${channelId}`).emit('reloadPage');
       return {};
     }, { admin: true });
+    on('admin:createApiKey', async ({ name }) => {
+      const { key, entry } = await createApiKey(name);
+      config.apiKeys.push(entry);
+      saveConfig();
+      pushAdminState();
+      return { key };
+    }, { admin: true });
+    on('admin:revokeApiKey', ({ id }) => {
+      if (!config.apiKeys.some((k) => k.id === id)) throw new Error('key_not_found');
+      config.apiKeys = config.apiKeys.filter((k) => k.id !== id);
+      saveConfig();
+      for (const session of whepSessions.values()) if (session.keyId === id) closeSession(session);
+      pushAdminState();
+      return {};
+    }, { admin: true });
     on('admin:stats', ({ channelId, days }) => summarizeStats(stats, channelId || '*', Math.min(Math.max(Number(days) || 90, 1), STATS_KEEP_DAYS)), { admin: true });
 
     socket.on('disconnect', () => {
@@ -684,7 +912,7 @@ async function start({
   // ---- statistics: one sample per minute for every live channel ----
   let statsDirty = false;
   const sampleTimer = setInterval(() => {
-    const samples = config.channels.filter((c) => live.has(c.id)).map((c) => ({ id: c.id, name: c.name, count: listenerCount(c.id) }));
+    const samples = config.channels.filter((c) => live.has(c.id)).map((c) => ({ id: c.id, name: c.name, count: listenerCount(c.id), external: consumerCount(c.id) }));
     if (!samples.length) return;
     addStatsSample(stats, dayKey(), samples);
     statsDirty = true;
@@ -721,6 +949,7 @@ async function start({
       proc?.kill();
     }
     devices.clear();
+    for (const session of whepSessions.values()) closeSession(session);
     if (statsDirty) writeJson(statsFile, stats);
     io.close();
     worker.close();
@@ -743,7 +972,7 @@ async function setPasswordCli(dataDir = process.env.DATA_DIR || path.join(__dirn
   console.log(password ? 'Passwort gespeichert. Bitte den Dienst neu starten.' : 'Passwort entfernt. Bitte den Dienst neu starten.');
 }
 
-module.exports = { start, detectIp, validateChannel, parseAlsaDevices, parseDeviceNames, parseChannelCount, captureArgs, listCaptureDevices, addStatsSample, summarizeStats, dayKey, hashPassword, verifyPassword, signToken, verifyToken, LANGUAGES };
+module.exports = { start, detectIp, validateChannel, createApiKey, findApiKey, pageChannels, parseOffer, buildAnswer, parseAlsaDevices, parseDeviceNames, parseChannelCount, captureArgs, listCaptureDevices, addStatsSample, summarizeStats, dayKey, hashPassword, verifyPassword, signToken, verifyToken, LANGUAGES };
 
 if (require.main === module) {
   if (process.argv.includes('--set-password')) {
