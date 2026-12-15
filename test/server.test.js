@@ -358,3 +358,225 @@ test('server: channels, auth guard, listening and statistics', async (t) => {
   await request(withToken.socket, 'admin:deleteChannel', { id: created.id });
   assert.equal(JSON.parse(fs.readFileSync(path.join(dataDir, 'config.json'), 'utf8')).channels.length, 1);
 });
+
+// ---- interface for external consumers ----
+
+/** Returns a WHEP offer like browsers and MediaMTX send it: a video section before the Opus audio section. */
+function whepOffer({ opus = 111, setup = 'actpass', direction = 'recvonly' } = {}) {
+  return ['v=0', 'o=- 1 1 IN IP4 0.0.0.0', 's=-', 't=0 0', 'a=group:BUNDLE 0 1',
+    'a=fingerprint:sha-256 F2:90:1C:36:71:F1:7C:5D:8E:12:B7:4E:1A:88:8A:9D:33:1C:B5:B2:83:34:78:E6:26:0F:A6:2C:C7:8E:81:BD',
+    'm=video 9 UDP/TLS/RTP/SAVPF 96 97', 'c=IN IP4 0.0.0.0', `a=setup:${setup}`, 'a=mid:0', 'a=ice-ufrag:abcd', 'a=ice-pwd:abcdefghijklmnopqrstuv',
+    'a=rtcp-mux', 'a=rtpmap:96 AV1/90000', 'a=rtpmap:97 rtx/90000', 'a=fmtp:97 apt=96', 'a=recvonly',
+    'm=audio 9 UDP/TLS/RTP/SAVPF 112 111 0', 'c=IN IP4 0.0.0.0', `a=setup:${setup}`, 'a=mid:1', 'a=ice-ufrag:abcd', 'a=ice-pwd:abcdefghijklmnopqrstuv',
+    'a=rtcp-mux', 'a=rtpmap:112 multiopus/48000/3', `a=rtpmap:${opus} opus/48000/2`, `a=fmtp:${opus} minptime=10;useinbandfec=1`, 'a=rtpmap:0 PCMU/8000',
+    `a=${direction}`, 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel', 'c=IN IP4 0.0.0.0', 'a=mid:2', ''].join('\r\n');
+}
+
+test('API keys are shown once and only the stored hash verifies them', async () => {
+  const { key, entry } = await server.createApiKey('  Media server ');
+  assert.match(key, /^ecg_[0-9a-f]{8}\.[A-Za-z0-9_-]{43}$/);
+  assert.equal(entry.name, 'Media server');
+  assert.ok(!JSON.stringify(entry).includes(key.split('.')[1]), 'the secret is not stored');
+  assert.equal(await server.findApiKey([entry], key), entry);
+  assert.equal(await server.findApiKey([entry], `${key.slice(0, -1)}${key.endsWith('A') ? 'B' : 'A'}`), null);
+  assert.equal(await server.findApiKey([], key), null);
+  assert.equal(await server.findApiKey([entry], undefined), null);
+  assert.equal(await server.findApiKey([entry], 'ecg_00000000.x'), null);
+  await assert.rejects(server.createApiKey(' '), /invalid_name/);
+});
+
+test('channels are filtered case-insensitively and paged with at most 100 per page', () => {
+  const channels = Array.from({ length: 150 }, (_, i) => ({ id: String(i), name: i % 2 ? `Russisch ${i}` : `Englisch ${i}`, language: 'ru', live: false }));
+  const all = server.pageChannels(channels, {});
+  assert.deepEqual([all.totalCount, all.items.length], [150, 100]);
+  const russian = server.pageChannels(channels, { filter: ' RUSS ', skip: '70', take: '10' });
+  assert.deepEqual([russian.totalCount, russian.items.map((c) => c.id)], [75, ['141', '143', '145', '147', '149']]);
+  assert.equal(server.pageChannels(channels, { take: '500' }).items.length, 100);
+  assert.equal(server.pageChannels(channels, { filter: '', skip: '', take: '' }).items.length, 100);
+  for (const paging of [{ skip: '-1' }, { take: '0' }, { take: 'x' }, { skip: '1.5' }]) assert.throws(() => server.pageChannels(channels, paging), /invalid_paging/);
+});
+
+test('WHEP offers are answered with the Opus section only', () => {
+  const offer = server.parseOffer(whepOffer());
+  assert.equal(offer.audio, 1);
+  assert.deepEqual([offer.iceUfrag, offer.setup, offer.media[1].opus.payloadType], ['abcd', 'actpass', 111]);
+  assert.equal(offer.fingerprints[0].algorithm, 'sha-256');
+  const transport = {
+    iceParameters: { usernameFragment: 'ufrag', password: 'pwd' },
+    iceCandidates: [{ foundation: 'udpcandidate', protocol: 'udp', priority: 1, address: '192.168.1.20', port: 10000, type: 'host' },
+      { foundation: 'tcpcandidate', protocol: 'tcp', priority: 2, address: '192.168.1.20', port: 10000, type: 'host', tcpType: 'passive' }],
+    dtlsParameters: { fingerprints: [{ algorithm: 'sha-256', value: 'AA:BB' }] },
+  };
+  const answer = server.buildAnswer(offer, transport, { rtpParameters: { codecs: [{ payloadType: 111, clockRate: 48000, channels: 2, parameters: {} }], encodings: [{ ssrc: 1234 }], rtcp: { cname: 'c' } } });
+  const sections = answer.split('\r\nm=');
+  assert.match(sections[0], /a=ice-lite\r\na=group:BUNDLE 1\r\n/);
+  assert.match(sections[1], /^video 0 UDP\/TLS\/RTP\/SAVPF 96\r\n[\s\S]*a=mid:0\r\na=inactive\r\na=rtpmap:96 AV1\/90000$/);
+  assert.match(sections[2], /^audio 9 UDP\/TLS\/RTP\/SAVPF 111\r\n/);
+  for (const line of ['a=mid:1', 'a=sendonly', 'a=setup:passive', 'a=ice-ufrag:ufrag', 'a=fingerprint:sha-256 AA:BB', 'a=rtpmap:111 opus/48000/2', 'a=ssrc:1234 cname:c',
+    'a=candidate:udpcandidate 1 udp 1 192.168.1.20 10000 typ host', 'a=candidate:tcpcandidate 1 tcp 2 192.168.1.20 10000 typ host tcptype passive']) {
+    assert.ok(sections[2].includes(`${line}\r\n`), line);
+  }
+  assert.match(sections[3], /^application 0 UDP\/DTLS\/SCTP webrtc-datachannel\r\nc=IN IP4 0\.0\.0\.0\r\na=mid:2\r\na=inactive\r\n$/);
+  assert.match(server.buildAnswer(server.parseOffer(whepOffer({ setup: 'passive' })), transport, { rtpParameters: { codecs: [{ payloadType: 111, clockRate: 48000, channels: 2 }], encodings: [{ ssrc: 1 }] } }), /a=setup:active/);
+
+  for (const sdp of [undefined, 'v=0', whepOffer({ direction: 'sendonly' }), whepOffer().replace(/a=rtpmap:111 opus/, 'a=rtpmap:111 G722'), whepOffer().replace(/a=fingerprint.*\r\n/, '')]) {
+    assert.throws(() => server.parseOffer(sdp), /invalid_sdp/);
+  }
+});
+
+test('statistics keep the highest number of external consumers per day', () => {
+  const stats = { days: {} };
+  server.addStatsSample(stats, '2026-12-13', [{ id: 'a', name: 'A', count: 3, external: 1 }, { id: 'b', name: 'B', count: 1, external: 1 }]);
+  server.addStatsSample(stats, '2026-12-13', [{ id: 'a', name: 'A', count: 3 }]);
+  server.addStatsSample(stats, '2026-12-14', [{ id: 'a', name: 'A', count: 0 }]);
+  const all = server.summarizeStats(stats, '*', 90, new Date('2026-12-14T12:00:00'));
+  assert.deepEqual(all.perDay.map((d) => [d.day, d.avg, d.max, d.external]), [['2026-12-13', 4, 4, 2], ['2026-12-14', 0, 0, 0]]);
+  assert.equal(server.summarizeStats(stats, 'a', 90, new Date('2026-12-14T12:00:00')).perDay[0].external, 1);
+});
+
+/** Starts a server with a sine tone as capture device and an admin socket; returns { url, request, close }. */
+async function startWithSine(t, options = {}) {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stream-test-'));
+  const { server: http, close } = await server.start({
+    port: 0, host: options.host || '127.0.0.1', announcedIp: '127.0.0.1', dataDir, ...options,
+    listDevices: async () => [{ id: 'sine', name: 'Test tone', inputs: 2 }],
+    captureSource: () => ['-re', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000,aformat=channel_layouts=stereo'],
+  });
+  const port = http.address().port;
+  const socket = io(`http://127.0.0.1:${port}`, { transports: ['websocket'], forceNew: true });
+  t.after(async () => {
+    socket.close();
+    await close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+  const request = (event, data = {}) => new Promise((resolve, reject) => {
+    socket.emit(event, data, (err, result) => (err ? reject(new Error(err)) : resolve(result)));
+  });
+  return { url: `http://127.0.0.1:${port}`, port, dataDir, request };
+}
+
+test('server: channel list and WHEP for external consumers', { skip: !hasFfmpeg() && 'ffmpeg is not installed' }, async (t) => {
+  const { url, dataDir, request } = await startWithSine(t, { rtcPort: 10903 });
+  const [channel] = (await request('admin:state')).channels;
+  const sdp = { 'content-type': 'application/sdp' };
+
+  // without a key the interface is off
+  assert.equal((await fetch(`${url}/api/v1/channels`)).status, 404);
+  assert.equal((await fetch(`${url}/whep/${channel.id}`, { method: 'POST', headers: sdp, body: whepOffer() })).status, 404);
+
+  const { key } = await request('admin:createApiKey', { name: 'Media server' });
+  const stored = JSON.parse(fs.readFileSync(path.join(dataDir, 'config.json'), 'utf8')).apiKeys;
+  assert.deepEqual(stored.map((k) => k.name), ['Media server']);
+  assert.ok(!JSON.stringify(stored).includes(key.split('.')[1]), 'the key is not stored in clear text');
+  const auth = { authorization: `Bearer ${key}` };
+  const unauthorized = await fetch(`${url}/api/v1/channels`);
+  assert.equal(unauthorized.status, 401);
+  assert.equal(unauthorized.headers.get('www-authenticate'), 'Bearer');
+  assert.equal((await fetch(`${url}/api/v1/channels`, { headers: { authorization: 'Bearer ecg_00000000.wrong' } })).status, 401);
+
+  // channel list with paging
+  const second = await request('admin:saveChannel', { name: 'English', language: 'en' });
+  assert.deepEqual(await (await fetch(`${url}/api/v1/channels?filter=engl&skip=0&take=10`, { headers: auth })).json(),
+    { totalCount: 1, items: [{ id: second.id, name: 'English', language: 'en', live: false }] });
+  assert.equal((await (await fetch(`${url}/api/v1/channels`, { headers: auth })).json()).totalCount, 2);
+  assert.equal((await fetch(`${url}/api/v1/channels?take=-1`, { headers: auth })).status, 400);
+
+  // WHEP errors: wrong content type, unknown channel, channel not live, invalid offer
+  const whep = (id, body = whepOffer(), headers = sdp) => fetch(`${url}/whep/${id}`, { method: 'POST', headers: { ...auth, ...headers }, body });
+  assert.equal((await whep(channel.id, whepOffer(), { 'content-type': 'text/plain' })).status, 415);
+  assert.equal((await whep('missing')).status, 404);
+  assert.equal((await whep(channel.id)).status, 409);
+  await request('admin:startCapture', { channelId: channel.id, device: 'sine', input: 0 });
+  assert.equal((await whep(channel.id, 'v=0')).status, 400);
+  const tooLarge = await whep(channel.id, `${whepOffer()}a=x:${'x'.repeat(70000)}\r\n`);
+  assert.deepEqual([tooLarge.status, (await tooLarge.text()).includes('at ')], [413, false]);
+
+  // a session is answered, counted apart from the listeners and ended with DELETE
+  const created = await whep(channel.id);
+  assert.equal(created.status, 201);
+  assert.equal(created.headers.get('content-type'), 'application/sdp; charset=utf-8');
+  const location = created.headers.get('location');
+  assert.match(location, new RegExp(`^/whep/${channel.id}/[0-9a-f]{32}$`));
+  assert.match(await created.text(), /a=ice-lite[\s\S]*a=rtpmap:111 opus\/48000\/2[\s\S]*a=candidate:/);
+  await new Promise((r) => setTimeout(r, 400));
+  let state = await request('admin:state');
+  assert.deepEqual([state.channels[0].consumers, state.channels[0].listeners, state.apiKeys[0].consumers], [1, 0, 1]);
+  assert.equal((await fetch(`${url}${location}`, { method: 'PATCH', headers: auth })).status, 405);
+  assert.equal((await fetch(`${url}${location}`, { method: 'DELETE' })).status, 401);
+  assert.equal((await fetch(`${url}${location}`, { method: 'DELETE', headers: auth })).status, 200);
+  assert.equal((await fetch(`${url}${location}`, { method: 'DELETE', headers: auth })).status, 404);
+
+  // stopping the channel ends its sessions
+  assert.equal((await whep(channel.id)).status, 201);
+  await request('admin:stopPublish', { channelId: channel.id });
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal((await request('admin:state')).channels[0].consumers, 0);
+
+  // revoking a key ends its sessions and refuses it from then on
+  await request('admin:startCapture', { channelId: channel.id, device: 'sine', input: 0 });
+  assert.equal((await whep(channel.id)).status, 201);
+  const other = await request('admin:createApiKey', { name: 'Other' });
+  state = await request('admin:state');
+  await request('admin:revokeApiKey', { id: state.apiKeys[0].id });
+  await assert.rejects(request('admin:revokeApiKey', { id: state.apiKeys[0].id }), /key_not_found/);
+  await new Promise((r) => setTimeout(r, 400));
+  state = await request('admin:state');
+  assert.deepEqual([state.channels[0].consumers, state.apiKeys.map((k) => k.name)], [0, ['Other']]);
+  assert.equal((await fetch(`${url}/api/v1/channels`, { headers: auth })).status, 401);
+  assert.equal((await fetch(`${url}/api/v1/channels`, { headers: { authorization: `Bearer ${other.key}` } })).status, 200);
+});
+
+test('server: too many wrong API keys are refused before they are checked', async (t) => {
+  const { url, request } = await startWithSine(t, { rtcPort: 10904 });
+  const { key } = await request('admin:createApiKey', { name: 'Media server' });
+  const wrong = { authorization: `Bearer ${key.slice(0, -2)}xx` };
+  const statuses = [];
+  for (let i = 0; i < 11; i++) statuses.push((await fetch(`${url}/api/v1/channels`, { headers: wrong })).status);
+  assert.deepEqual(statuses, [...Array(10).fill(401), 429]);
+  const refused = await fetch(`${url}/api/v1/channels`, { headers: { authorization: `Bearer ${key}` } });
+  assert.equal(refused.status, 429);
+  assert.equal(refused.headers.get('retry-after'), '60');
+});
+
+function hasDocker() {
+  try {
+    require('child_process').execFileSync('docker', ['version', '--format', '{{.Server.Version}}'], { stdio: 'ignore', timeout: 10000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// MediaMTX pulls a channel over WHEP like a media server does. The container reaches this computer at its network address.
+const MEDIAMTX_IMAGE = 'bluenviron/mediamtx:1.22.1';
+test('server: MediaMTX receives a channel over WHEP', { skip: (!hasFfmpeg() || !hasDocker() || !server.detectIp()) && 'needs ffmpeg, Docker and a network address', timeout: 180000 }, async (t) => {
+  const { execFileSync, spawnSync } = require('child_process');
+  const ip = server.detectIp();
+  const { port, dataDir, request } = await startWithSine(t, { host: '0.0.0.0', rtcPort: 10905, announcedIp: ip });
+  const [channel] = (await request('admin:state')).channels;
+  await request('admin:startCapture', { channelId: channel.id, device: 'sine', input: 0 });
+  const { key } = await request('admin:createApiKey', { name: 'MediaMTX' });
+  const config = path.join(dataDir, 'mediamtx.yml');
+  fs.writeFileSync(config, ['authInternalUsers:', '  - user: any', '    permissions:', '      - action: api', 'api: yes', 'rtsp: no', 'rtmp: no', 'hls: no', 'webrtc: no', 'srt: no',
+    'paths:', '  ecg:', `    source: whep://${ip}:${port}/whep/${channel.id}`, `    whepBearerToken: ${key}`, ''].join('\n'));
+  const name = `stream-test-mediamtx-${process.pid}`;
+  t.after(() => spawnSync('docker', ['rm', '-f', name], { stdio: 'ignore' }));
+  execFileSync('docker', ['run', '-d', '--name', name, '-p', '127.0.0.1::9997', '-v', `${config}:/mediamtx.yml:ro`, MEDIAMTX_IMAGE], { stdio: 'ignore' });
+  const apiPort = execFileSync('docker', ['port', name, '9997/tcp']).toString().trim().split(':').pop();
+
+  let path_;
+  for (let i = 0; i < 60 && !(path_?.ready && path_.bytesReceived > 20000); i++) {
+    await new Promise((r) => setTimeout(r, 1000));
+    path_ = await fetch(`http://127.0.0.1:${apiPort}/v3/paths/get/ecg`).then((r) => r.json()).catch(() => null);
+  }
+  assert.ok(path_?.ready, `MediaMTX path not ready: ${JSON.stringify(path_)}\n${spawnSync('docker', ['logs', name]).stderr}`);
+  assert.deepEqual(path_.tracks, ['Opus']);
+  assert.ok(path_.bytesReceived > 20000, `${path_.bytesReceived} bytes`);
+  const state = await request('admin:state');
+  assert.deepEqual([state.channels[0].consumers, state.channels[0].listeners], [1, 0]);
+
+  // when the channel stops, the session ends and MediaMTX loses the stream
+  await request('admin:stopPublish', { channelId: channel.id });
+  await new Promise((r) => setTimeout(r, 2000));
+  assert.equal((await request('admin:state')).channels[0].consumers, 0);
+});

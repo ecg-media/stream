@@ -73,7 +73,7 @@
                         <h2 data-i18n="allDays"></h2>
                         <div class="table-wrap">
                             <table>
-                                <thead><tr><th data-i18n="date"></th><th data-i18n="day"></th><th class="num" data-i18n="avgListeners"></th><th class="num" data-i18n="maximum"></th><th class="num" data-i18n="airtime"></th></tr></thead>
+                                <thead><tr><th data-i18n="date"></th><th data-i18n="day"></th><th class="num" data-i18n="avgListeners"></th><th class="num" data-i18n="maximum"></th><th class="num" data-i18n="airtime"></th><th class="num" data-i18n="maxConsumers"></th></tr></thead>
                                 <tbody id="stats_table"></tbody>
                             </table>
                         </div>
@@ -121,6 +121,22 @@
                     </div>
                 </form>
             </section>
+            <section class="admin-only">
+                <h3 data-i18n="externalConsumers"></h3>
+                <p class="muted" data-i18n="externalConsumersHint"></p>
+                <div id="api_keys"></div>
+                <div class="notice" id="new_key" hidden>
+                    <span data-icon="vpn_key"></span>
+                    <div>
+                        <p data-i18n="newKeyHint"></p>
+                        <p class="secret" id="new_key_value"></p>
+                    </div>
+                </div>
+                <form id="form_api_key">
+                    <label class="field"><span data-i18n="keyName"></span><input type="text" id="input_key_name" maxlength="60" required></label>
+                    <div class="actions"><button class="btn" type="submit" data-i18n="createKey"></button></div>
+                </form>
+            </section>
             <section id="logout_section" hidden>
                 <button class="btn tonal" type="button" id="btn_logout"><span data-icon="logout"></span><span data-i18n="logout"></span></button>
             </section>
@@ -144,6 +160,7 @@
                     <h2 class="name"></h2>
                     <span class="badge state"></span>
                     <span class="meta" data-i18n-label="listeners"><span data-icon="group"></span><span class="listeners">0</span></span>
+                    <span class="meta consumers" data-i18n-label="externalConsumers" hidden><span data-icon="share"></span><span class="count">0</span></span>
                 </div>
                 <div class="muted language"></div>
                 <div class="meter" aria-hidden="true"><i></i></div>

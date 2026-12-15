@@ -163,7 +163,7 @@ Under **Statistics** you see:
 
 - how many listeners were connected **per day** on average (and the maximum),
 - the average per **weekday** (Mon – Sun),
-- a table with all days and the airtime.
+- a table with all days, the airtime and the highest number of external consumers (see below).
 
 A sample is taken **every minute while a channel is sending**. The average is given in **whole listeners** and is calculated only over the minutes in which at least one person was listening. So if one person listens, it shows "1" – even if the broadcast was running before. The airtime in the table is the whole time that was sent. You can view the statistics for all channels combined or for a single channel. Statistics are kept for **400 days**; older days are deleted automatically.
 
@@ -281,6 +281,20 @@ location / {
 ```
 
 Over HTTPS, sending from the microphones of other devices ("This browser") works as well.
+
+### Passing channels on to other servers (external consumers)
+
+Other servers can take over the channels, for example a media server that passes them on to its own listeners. They use the standard interface **WHEP**, so any WHEP-capable system works (e.g. MediaMTX). The interface is **off** until you create a key.
+
+1. Open the **gear icon at the top right → External consumers**, enter a name (e.g. "Media server") and select **Create key**.
+2. Copy the key that appears. It is shown **only once**; only a hash of it is stored.
+3. Enter the address of this computer (e.g. `http://192.168.1.20`) and the key in the other server. The other server lists the channels and lets you choose one.
+
+The list shows for every key how many sessions are connected right now. **Revoke** disconnects them at once and refuses the key from then on. External consumers are not counted as listeners; the statistics show their highest number per day separately.
+
+If the other server is not in the same network, `RTC_PORT` (UDP, otherwise TCP) must be reachable from there, and `IP` must be the address under which it reaches this computer – just like for listeners from outside.
+
+Technical details of the interface: [docs/architecture.md](docs/architecture.md#interface-for-external-consumers).
 
 ### Starting without the installer (developers)
 
